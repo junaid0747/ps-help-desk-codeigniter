@@ -1,0 +1,70 @@
+stages:
+  - build
+
+variables:
+  ACR_NAME: "RegestryPshelpdeskProd"
+  ACR_LOGIN_SERVER: "${ACR_NAME}.azurecr.io"
+  CONTAINER_APP_NAME: "containerapp-pshelpdesk-prod"
+  CRON_JOB_NAME: "cron-job-pshelpdesk-prod"
+  RESOURCE_GROUP: "rg-pshelpdesk-prod"
+  IMAGE_NAME: "$ACR_LOGIN_SERVER/app-pshelpdesk"
+  TAG_COMMIT_SHA: "$IMAGE_NAME:$CI_COMMIT_SHORT_SHA"
+
+  DOCKER_HOST: tcp://docker:2375
+  DOCKER_TLS_CERTDIR: ""
+
+build-push-deploy:
+  stage: build
+  image: ubuntu:22.04
+  services:
+    - name: docker:dind
+      command: ["--mtu=1460"]
+  before_script:
+    - apt-get update
+    - apt-get install -y curl gnupg2 ca-certificates lsb-release apt-transport-https software-properties-common
+    # Install Docker CLI
+    - curl -fsSL https://get.docker.com | sh
+    # Install Azure CLI
+    - curl -sL https://aka.ms/InstallAzureCLIDeb | bash
+  script:
+    - echo "📄 Creating .env file from GitLab variable...."
+    - cp "$DOTENV" .env
+    - echo "🔐 Restoring secrets...."
+    - mkdir -p secret
+    - cp "$FIREBASE_JSON" secret/ps-helpdesk-app-firebase-adminsdk-fbsvc-a7697a07fc.json
+    - cp "$DIGICERT_ROOT_CERT" secret/DigiCertGlobalRootG2.crt.pem
+
+    - echo "🐳 Building Docker image..."
+    - docker build -t "$TAG_COMMIT_SHA" .
+
+    - echo "🔐 Logging in to Azure Container Registry..."
+    - echo "$SPN_BUILTINSOFTSGITLABSPN_PASSWORD" | docker login "$ACR_LOGIN_SERVER" -u "$SPN_BUILTINSOFTGITLABSPN_APPID" --password-stdin
+    - echo "✅ Logged in to ACR using Service Principal (SPN)."
+
+    - echo "📤 Pushing Docker image to ACR..."
+    - docker push "$TAG_COMMIT_SHA"
+
+    - echo "🔐 Logging into Azure CLI..."
+    - az login --service-principal -u "$SPN_BUILTINSOFTGITLABSPN_APPID" -p "$SPN_BUILTINSOFTSGITLABSPN_PASSWORD" --tenant "$SPN_BUILTINSOFTGITLABSPN_TENANT"
+
+    - echo "🚀 Deploying to Azure Container App...."
+    - >
+      az containerapp update 
+      --name "$CONTAINER_APP_NAME" 
+      --resource-group "$RESOURCE_GROUP" 
+      --image "$TAG_COMMIT_SHA" 
+      --set-env-vars GIT_COMMIT="$CI_COMMIT_SHA"
+
+    - echo "⏰ Updating Azure Container App Cron Job to use new image..."
+    - >
+      az containerapp job update
+      --name "$CRON_JOB_NAME"
+      --resource-group "$RESOURCE_GROUP"
+      --image "$TAG_COMMIT_SHA"
+
+  only:
+    - main
+    - master
+    - production
+    - tags
+
